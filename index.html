@@ -11,6 +11,8 @@
             document.write('<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"><\/script>');
         }
     </script>
+    <!-- نسخة xlsx تدعم التنسيق عند الحفظ (متوافقة مع xlsx الأصلية) -->
+    <script src="libs/xlsx-js-style.min.js"></script>
     <script src="libs/html2pdf.bundle.min.js"></script>
     <script>
         if (typeof html2pdf === 'undefined') {
@@ -668,6 +670,21 @@
 
             <div id="fileInfo" style="display: none;" class="alert alert-info">
                 <span>📁 تم تحميل ومعالجة الملف بنجاح: <strong id="fileName"></strong> (<span id="rowCount">0</span> صنف)</span>
+            </div>
+        </section>
+
+        <!-- تنسيق ملف الجرد الخام -->
+        <section class="card" style="margin-bottom: 25px;">
+            <div class="card-header">
+                <div class="card-title"><span>📋 ملف الجرد النهائي</span></div>
+            </div>
+            <div style="padding: 6px 4px;">
+                <div style="font-size:0.9rem; color:#475569; margin-bottom:10px;">
+                    يحذف عمودي Barcode و GTIN وصفّي الإجمالي القديمين، ويضيف أعمدة before/after cost و sale بمعادلاتها وإجماليات الفروقات، مع التنسيق الكامل — بدون تغيير باقي البيانات.
+                </div>
+                <input type="file" id="rawFormatInput" accept=".xlsx,.xls" style="display:none;">
+                <button type="button" class="btn btn-success" id="btnFormatRaw">📂 ارفع الملف الخام واحصل على ملف الجرد النهائي</button>
+                <div id="rawFormatStatus" style="margin-top:10px; font-weight:600;"></div>
             </div>
         </section>
 
@@ -1693,6 +1710,155 @@
             const rawMatrix = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
             parseMatrixData(rawMatrix);
         });
+    </script>
+    <script>
+    // ===== تنسيق ملف الجرد الخام ليطابق ملف الجرد النهائي =====
+    (function () {
+        const input = document.getElementById('rawFormatInput');
+        const btn = document.getElementById('btnFormatRaw');
+        const statusEl = document.getElementById('rawFormatStatus');
+        btn.addEventListener('click', () => input.click());
+        input.addEventListener('change', () => {
+            const file = input.files[0];
+            if (!file) return;
+            statusEl.style.color = '#1e40af';
+            statusEl.textContent = '⏳ جاري المعالجة...';
+            const reader = new FileReader();
+            reader.onload = e => {
+                setTimeout(() => {
+                    try {
+                        const out = formatRawInventory(e.target.result, file.name);
+                        statusEl.style.color = '#15803d';
+                        statusEl.textContent = '✅ تم إنشاء وتنزيل ملف الجرد النهائي: ' + out;
+                    } catch (err) {
+                        console.error(err);
+                        statusEl.style.color = '#b91c1c';
+                        statusEl.textContent = '❌ ' + err.message;
+                    }
+                    input.value = '';
+                }, 50);
+            };
+            reader.readAsArrayBuffer(file);
+        });
+
+        function formatRawInventory(buffer, name) {
+            const wb = XLSX.read(buffer, { type: 'array' });
+            const ws = wb.Sheets[wb.SheetNames[0]];
+            const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
+            if (!aoa.length) throw new Error('الملف فارغ');
+            const hdr = aoa[0].map(h => (h == null ? '' : String(h).trim()));
+            const idx = n => hdr.indexOf(n);
+            const required = ['Int. Reference', 'Product', 'Before Adjustment', 'After Adjustment', 'Cost Per Unit', 'Sales Price Per Unit', 'Final Cost'];
+            const missing = required.filter(n => idx(n) < 0);
+            if (missing.length) throw new Error('الملف ليس بصيغة الجرد الخام. أعمدة ناقصة: ' + missing.join(', '));
+
+            // الأعمدة الباقية = كل الأعمدة ما عدا Barcode و GTIN والأعمدة الفارغة
+            const drop = new Set(['Barcode', 'GTIN', '']);
+            const keep = [];
+            hdr.forEach((h, i) => { if (!drop.has(h)) keep.push(i); });
+            const expiryCol = keep.findIndex(i => hdr[i] === 'Expiry Date');
+            const finalCostIdx = idx('Final Cost');
+
+            // حذف صفّي الإجمالي القديمين (Total Cost) مع الإبقاء على الصفين فارغين كما في الملف النهائي
+            const rows = aoa.slice(1).map(r => {
+                if (r[finalCostIdx] === 'Total Cost') return null;
+                return keep.map(i => (r[i] === undefined ? null : r[i]));
+            });
+            for (let i = 0; i < rows.length; i++) {
+                if (rows[i] === null) {
+                    rows[i] = keep.map(() => null);
+                    if (i + 1 < rows.length) rows[i + 1] = keep.map(() => null);
+                    i++;
+                }
+            }
+            const nCols = keep.length;                 // 14 في الملف المعتاد
+            const N = rows.length + 1;                 // آخر صف بيانات (رقم الصف في إكسيل)
+            const colIdx = n => keep.findIndex(i => hdr[i] === n);
+            const cE = colIdx('Before Adjustment'), cF = colIdx('After Adjustment');
+            const cH = colIdx('Cost Per Unit'), cI = colIdx('Sales Price Per Unit');
+            const L = i => XLSX.utils.encode_col(i);
+
+            // ---- التنسيق ----
+            const thin = { style: 'thin', color: { rgb: 'BFBFBF' } };
+            const border = { top: thin, bottom: thin, left: thin, right: thin };
+            const font = (sz) => ({ name: 'Calibri', sz: sz, bold: true, color: { rgb: '000000' } });
+            const fill = rgb => ({ patternType: 'solid', fgColor: { rgb } });
+            const colAlign = i => {          // نفس محاذاة الملف النهائي
+                const h = hdr[keep[i]];
+                if (i >= nCols) return 'center';
+                if (h === 'Expiry Date') return 'left';
+                if (['Lot/Serial Number', 'Before Adjustment', 'After Adjustment', 'Difference'].includes(h)) return 'center';
+                return undefined;
+            };
+            const mk = (i, header) => {
+                const a = colAlign(i);
+                const al = { vertical: i >= nCols ? 'center' : 'bottom' };
+                if (a) al.horizontal = a;
+                if (header) al.wrapText = true;
+                return { font: font(12), border, alignment: al, fill: header ? fill('E9ECEF') : undefined };
+            };
+
+            const total = nCols + 4;
+            const sheet = {};
+            const put = (r, c, cell) => { sheet[XLSX.utils.encode_cell({ r: r, c: c })] = cell; };
+            const heads = keep.map(i => String(aoa[0][i])).concat(['before cost ', 'before sale', 'after cost', 'after sale']);
+            heads.forEach((h, c) => put(0, c, { t: 's', v: h, s: mk(c, true) }));
+
+            const sums = [0, 0, 0, 0];
+            rows.forEach((row, ri) => {
+                const r = ri + 1, xr = r + 1;
+                row.forEach((v, c) => {
+                    const s = mk(c, false);
+                    if (v === null || v === '') { put(r, c, { t: 'z', s }); return; }
+                    if (typeof v === 'number') {
+                        const cell = { t: 'n', v, s };
+                        if (c === expiryCol) cell.z = 'yyyy-mm-dd hh:mm:ss';
+                        put(r, c, cell);
+                    } else if (typeof v === 'boolean') put(r, c, { t: 'b', v, s });
+                    else put(r, c, { t: 's', v: String(v), s });
+                });
+                const num = c => (typeof row[c] === 'number' ? row[c] : 0);
+                const vals = [num(cE) * num(cH), num(cE) * num(cI), num(cF) * num(cH), num(cF) * num(cI)];
+                const fs = [L(cE) + xr + '*' + L(cH) + xr, L(cE) + xr + '*' + L(cI) + xr, L(cF) + xr + '*' + L(cH) + xr, L(cF) + xr + '*' + L(cI) + xr];
+                vals.forEach((v, k) => { sums[k] += v; put(r, nCols + k, { t: 'n', v, f: fs[k], s: mk(nCols + k, false) }); });
+            });
+
+            // ---- بلوك الإجماليات ----
+            const o = nCols;                           // عمود O
+            const base = N;                            // فهرس الصف (صفري) أول صف في البلوك = N+1 في إكسيل
+            const cs = (rgb, sz, h, v) => ({ font: font(sz), border, fill: rgb ? fill(rgb) : undefined, alignment: { horizontal: h, vertical: v } });
+            const labels = ['TOTAL BEFOR COST', 'TOTAL BEFOR SALES ', 'TOTAL AFTER COST ', 'TOTAL AFTER SALES'];
+            labels.forEach((t, k) => put(base, o + k, { t: 's', v: t, s: cs('92D050', 16, undefined, 'bottom') }));
+            const colsRange = k => L(o + k) + '2:' + L(o + k) + N;
+            sums.forEach((v, k) => put(base + 1, o + k, { t: 'n', v, f: 'SUM(' + colsRange(k) + ')', s: cs('FFFF00', 18, 'center', 'center') }));
+            const r3 = base + 2, r4 = base + 3, sr = base + 2;   // صفوف 3 و4 من البلوك (صفرية)
+            const blue = '92CDDC', purple = 'CCC0DA';
+            put(r3, o, { t: 's', v: 'DIFFERENT COST', s: cs(blue, 16, undefined, 'bottom') });
+            put(r3, o + 1, { t: 'z', s: cs(null, 18, 'center', 'center') });
+            put(r3, o + 2, { t: 'z', s: cs(null, 18, 'center', 'center') });
+            put(r3, o + 3, { t: 's', v: 'DIFFERENT SALES', s: cs(blue, 16, 'center', 'center') });
+            const dCost = sums[2] - sums[0], dSales = sums[3] - sums[1];
+            put(r4, o, { t: 'n', v: dCost, f: L(o + 2) + sr + '-' + L(o) + sr, s: cs(purple, 18, 'center', 'center') });
+            put(r4, o + 1, { t: 'z', s: cs(purple, 18, undefined, 'bottom') });
+            put(r4, o + 2, { t: 'z', s: cs(purple, 18, 'center', 'center') });
+            put(r4, o + 3, { t: 'n', v: dSales, f: L(o + 3) + sr + '-' + L(o + 1) + sr, s: cs(purple, 18, 'center', 'center') });
+
+            const lastRow = base + 3;                  // آخر صف (صفري)
+            sheet['!ref'] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: lastRow, c: total - 1 } });
+            const widths = [11.67, 74.78, 13.56, 19.67, 13.89, 13.89, 12.56, 8.56, 8.56, 8.56, 8.56, 8.56, 16.22, 26.22, 26.56, 25.56, 24.67];
+            // 11.67 .. بحسب الملف النهائي (A..R) بعد حذف Barcode/GTIN
+            const W = [11.67, 74.78, 13.56, 19.67, 13.89, 13.89, 12.56, 8.56, 8.56, 8.56, 8.56, 8.56, 8.56, 16.22, 26.22, 26.56, 25.56, 24.67];
+            sheet['!cols'] = Array.from({ length: total }, (_, i) => ({ wch: W[i] || 14 }));
+            sheet['!rows'] = Array.from({ length: lastRow + 1 }, () => ({ hpt: 33 }));
+            sheet['!autofilter'] = { ref: 'C1:' + L(total - 1) + (lastRow + 1) };
+
+            const outWb = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(outWb, sheet, wb.SheetNames[0].substring(0, 31));
+            const outName = 'ملف_الجرد_النهائي.xlsx';
+            XLSX.writeFile(outWb, outName, { cellStyles: true });
+            return outName;
+        }
+    })();
     </script>
 </body>
 </html>
